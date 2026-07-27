@@ -32,6 +32,8 @@ protected:
 	bool LoadAssetRegistryFromPak(FPakFile* InPakFile, FPakFileEntryPtr InPakFileEntry, const FAES::FAESKey& DecryptAESKey);
 
 	bool PreLoadPak(const FString& InPakPath, const FString& InDefaultAESKey, FString& OutDecryptKey);
+	bool DecodeAESKey(const FString& InKey, FAES::FAESKey& OutAESKey, bool bShowWarning);
+	bool RequestAESKey(const FString& InPakPath, const FGuid& InEncryptionKeyGuid, FString& OutDecryptKey, FAES::FAESKey& OutAESKey);
 	bool ValidateEncryptionKey(TArray<uint8>& IndexData, const FSHAHash& InExpectedHash, const FAES::FAESKey& InAESKey);
 	bool TryDecryptPak(FArchive* InReader, const FPakInfo& InPakInfo, const FString& InKey, bool bShowWarning);
 

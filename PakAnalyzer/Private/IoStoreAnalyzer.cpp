@@ -22,6 +22,89 @@
 #include "IO/PackageStore.h"
 #include "CommonDefines.h"
 
+namespace
+{
+	bool TryGetZenPackageSummary(const uint8* Data, uint64 DataSize, const FZenPackageSummary*& OutPackageSummary, FString& OutError)
+	{
+		OutPackageSummary = nullptr;
+		OutError.Reset();
+
+		if (Data == nullptr)
+		{
+			OutError = TEXT("payload is null");
+			return false;
+		}
+
+		if (DataSize < sizeof(FZenPackageSummary))
+		{
+			OutError = FString::Printf(TEXT("payload too small: %llu < %llu"), DataSize, uint64(sizeof(FZenPackageSummary)));
+			return false;
+		}
+
+		const FZenPackageSummary* PackageSummary = reinterpret_cast<const FZenPackageSummary*>(Data);
+		const uint64 HeaderSize = PackageSummary->HeaderSize;
+		if (HeaderSize < sizeof(FZenPackageSummary))
+		{
+			OutError = FString::Printf(TEXT("invalid HeaderSize: %llu < %llu"), HeaderSize, uint64(sizeof(FZenPackageSummary)));
+			return false;
+		}
+
+		if (HeaderSize > DataSize)
+		{
+			OutError = FString::Printf(TEXT("invalid HeaderSize: %llu > payload size %llu"), HeaderSize, DataSize);
+			return false;
+		}
+
+		auto IsOffsetInHeader = [HeaderSize](int32 Offset)
+		{
+			return Offset >= 0 && uint64(Offset) <= HeaderSize;
+		};
+
+		if (!IsOffsetInHeader(PackageSummary->ImportedPublicExportHashesOffset)
+			|| !IsOffsetInHeader(PackageSummary->ImportMapOffset)
+			|| !IsOffsetInHeader(PackageSummary->ExportMapOffset)
+			|| !IsOffsetInHeader(PackageSummary->ExportBundleEntriesOffset)
+			|| !IsOffsetInHeader(PackageSummary->DependencyBundleHeadersOffset)
+			|| !IsOffsetInHeader(PackageSummary->DependencyBundleEntriesOffset)
+			|| !IsOffsetInHeader(PackageSummary->ImportedPackageNamesOffset))
+		{
+			OutError = TEXT("one or more summary offsets are outside HeaderSize");
+			return false;
+		}
+
+		if (!(PackageSummary->ImportedPublicExportHashesOffset <= PackageSummary->ImportMapOffset
+			&& PackageSummary->ImportMapOffset <= PackageSummary->ExportMapOffset
+			&& PackageSummary->ExportMapOffset <= PackageSummary->ExportBundleEntriesOffset
+			&& PackageSummary->ExportBundleEntriesOffset <= PackageSummary->DependencyBundleHeadersOffset
+			&& PackageSummary->DependencyBundleHeadersOffset <= PackageSummary->DependencyBundleEntriesOffset
+			&& PackageSummary->DependencyBundleEntriesOffset <= PackageSummary->ImportedPackageNamesOffset))
+		{
+			OutError = TEXT("summary offsets are not monotonically increasing");
+			return false;
+		}
+
+		OutPackageSummary = PackageSummary;
+		return true;
+	}
+
+	bool WriteBufferToFile(IPlatformFile& PlatformFile, const FString& FilePath, const uint8* Data, uint64 DataSize)
+	{
+		TUniquePtr<IFileHandle> FileHandle(PlatformFile.OpenWrite(*FilePath));
+		if (!FileHandle.IsValid())
+		{
+			return false;
+		}
+
+		if (!FileHandle->Write(Data, static_cast<int64>(DataSize)))
+		{
+			return false;
+		}
+
+		FileHandle->Flush();
+		return true;
+	}
+}
+
 FIoStoreAnalyzer::FIoStoreAnalyzer()
 {
 
@@ -37,14 +120,25 @@ bool FIoStoreAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TAr
 {
 	TArray<FString> UcasFiles;
 	TArray<FString> UsedDefaultAESKeys;
+	FString SharedDefaultAESKey;
 	IPlatformFile& PlatformFile = IPlatformFile::GetPlatformPhysical();
 	for (int32 i = 0; i < InPakPaths.Num(); ++i)
 	{
 		const FString& PakPath = InPakPaths[i];
 		if (PlatformFile.FileExists(*PakPath) && PakPath.EndsWith(".ucas"))
 		{
+			FString DefaultAESKey = InDefaultAESKeys.IsValidIndex(i) ? InDefaultAESKeys[i] : TEXT("");
+			if (DefaultAESKey.IsEmpty() && !SharedDefaultAESKey.IsEmpty())
+			{
+				DefaultAESKey = SharedDefaultAESKey;
+			}
+			else if (!DefaultAESKey.IsEmpty() && SharedDefaultAESKey.IsEmpty())
+			{
+				SharedDefaultAESKey = DefaultAESKey;
+			}
+
 			UcasFiles.Add(PakPath);
-			UsedDefaultAESKeys.Add(InDefaultAESKeys.IsValidIndex(i) ? InDefaultAESKeys[i] : TEXT(""));
+			UsedDefaultAESKeys.Add(DefaultAESKey);
 		}
 	}
 
@@ -222,13 +316,34 @@ TSharedPtr<FIoStoreReader> FIoStoreAnalyzer::CreateIoStoreReader(const FString& 
 
 bool FIoStoreAnalyzer::InitializeGlobalReader(const FString& InPakPath)
 {
+	FString DefaultAESKey;
+	for (const FString& AESKey : DefaultAESKeys)
+	{
+		if (!AESKey.IsEmpty())
+		{
+			DefaultAESKey = AESKey;
+			break;
+		}
+	}
+
 	FString DecryptKey;
 	const FString GlobalContainerPath = FPaths::GetPath(InPakPath) / TEXT("global");
-	GlobalIoStoreReader = CreateIoStoreReader(GlobalContainerPath, TEXT(""), DecryptKey);
+	GlobalIoStoreReader = CreateIoStoreReader(GlobalContainerPath, DefaultAESKey, DecryptKey);
 	if (!GlobalIoStoreReader.IsValid())
 	{
 		UE_LOG(LogPakAnalyzer, Error, TEXT("IoStore failed load global container: %s!"), *GlobalContainerPath);
 		return false;
+	}
+
+	if (!DecryptKey.IsEmpty())
+	{
+		for (FString& AESKey : DefaultAESKeys)
+		{
+			if (AESKey.IsEmpty())
+			{
+				AESKey = DecryptKey;
+			}
+		}
 	}
 
 	UE_LOG(LogPakAnalyzer, Display, TEXT("Loading script imports..."));
@@ -369,11 +484,26 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 		int32 ReaderIndex;
 	};
 
+	FString SharedDefaultAESKey;
+	for (const FString& AESKey : InDefaultAESKeys)
+	{
+		if (!AESKey.IsEmpty())
+		{
+			SharedDefaultAESKey = AESKey;
+			break;
+		}
+	}
+
 	TArray<FChunkInfo> AllChunkIds;
 	for (int32 PakIndex = 0; PakIndex < InPaks.Num(); ++PakIndex)
 	{
 		const FString& ContainerFilePath = InPaks[PakIndex];
-		const FString& DefaultAESKey = InDefaultAESKeys.IsValidIndex(PakIndex) ? InDefaultAESKeys[PakIndex] : TEXT("");
+		FString DefaultAESKey = InDefaultAESKeys.IsValidIndex(PakIndex) ? InDefaultAESKeys[PakIndex] : TEXT("");
+		if (DefaultAESKey.IsEmpty() && !SharedDefaultAESKey.IsEmpty())
+		{
+			DefaultAESKey = SharedDefaultAESKey;
+		}
+
 		FString DecryptKey;
 
 		TSharedPtr<FIoStoreReader> Reader = CreateIoStoreReader(ContainerFilePath, DefaultAESKey, DecryptKey);
@@ -381,6 +511,10 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 		{
 			UE_LOG(LogPakAnalyzer, Warning, TEXT("Failed to read container '%s'"), *ContainerFilePath);
 			continue;
+		}
+		if (!DecryptKey.IsEmpty())
+		{
+			SharedDefaultAESKey = DecryptKey;
 		}
 
 		FContainerInfo Info;
@@ -539,15 +673,24 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 		{
 			FIoReadOptions ReadOptions;
 			TIoStatusOr<FIoBuffer> IoBuffer = Reader->Read(PackageInfo.ChunkId, ReadOptions);
+			if (!IoBuffer.IsOk())
+			{
+				UE_LOG(LogPakAnalyzer, Warning, TEXT("IoStore failed reading ExportBundleData for PackageId=%llu from %s"), PackageInfo.PackageId.Value(), *ContainerInfo.Summary.PakFilePath);
+				return;
+			}
 
 			const uint8* PackageSummaryData = IoBuffer.ValueOrDie().Data();
-			const FZenPackageSummary* PackageSummary = reinterpret_cast<const FZenPackageSummary*>(PackageSummaryData);
-			if (PackageSummary->HeaderSize > IoBuffer.ValueOrDie().DataSize())
+			const uint64 PackageSummaryDataSize = IoBuffer.ValueOrDie().DataSize();
+			const FZenPackageSummary* PackageSummary = nullptr;
+			FString InvalidSummaryReason;
+			if (!TryGetZenPackageSummary(PackageSummaryData, PackageSummaryDataSize, PackageSummary, InvalidSummaryReason))
 			{
-				ReadOptions.SetRange(0, PackageSummary->HeaderSize);
-				IoBuffer = Reader->Read(PackageInfo.ChunkId, ReadOptions);
-				PackageSummaryData = IoBuffer.ValueOrDie().Data();
-				PackageSummary = reinterpret_cast<const FZenPackageSummary*>(PackageSummaryData);
+				UE_LOG(LogPakAnalyzer, Warning,
+					TEXT("Skipping Zen package parsing for PackageId=%llu from %s: %s"),
+					PackageInfo.PackageId.Value(),
+					*ContainerInfo.Summary.PakFilePath,
+					*InvalidSummaryReason);
+				return;
 			}
 
 			TArrayView<const uint8> HeaderDataView(PackageSummaryData + sizeof(FZenPackageSummary), PackageSummary->HeaderSize - sizeof(FZenPackageSummary));
@@ -575,102 +718,73 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 			{
 				PackageNameMap = LoadNameBatch(HeaderDataReader);
 			}
-
-			PackageInfo.CookedHeaderSize = PackageSummary->_Unused; // Was CookedHeaderSize;
-			PackageInfo.PackageName = PackageNameMap[PackageSummary->Name.GetIndex()].ToName(PackageSummary->Name.GetNumber());
-			PackageInfo.ImportedPublicExportHashes = MakeArrayView<const uint64>(reinterpret_cast<const uint64*>(PackageSummaryData + PackageSummary->ImportedPublicExportHashesOffset), (PackageSummary->ImportMapOffset - PackageSummary->ImportedPublicExportHashesOffset) / sizeof(uint64));
-			
-			const FPackageObjectIndex* ImportMap = reinterpret_cast<const FPackageObjectIndex*>(PackageSummaryData + PackageSummary->ImportMapOffset);
-			PackageInfo.Imports.SetNum((PackageSummary->ExportMapOffset - PackageSummary->ImportMapOffset) / sizeof(FPackageObjectIndex));
-			for (int32 ImportIndex = 0; ImportIndex < PackageInfo.Imports.Num(); ++ImportIndex)
+			if (PackageNameMap.Num() > 0 && (uint32)(PackageNameMap.Num()) > PackageSummary->Name.GetIndex())
 			{
-				FIoStoreImport& Import = PackageInfo.Imports[ImportIndex];
-				Import.GlobalImportIndex = ImportMap[ImportIndex];
-			}
-			
-			const FPackageStoreExportEntry* ExportEntry = ContainerInfo.StoreEntryMap.Find(PackageInfo.PackageId);
-			if (ExportEntry)
-			{
-				PackageInfo.DependencyPackages = ExportEntry->DependencyPackages;
-				const FExportMapEntry* ExportMap = reinterpret_cast<const FExportMapEntry*>(PackageSummaryData + PackageSummary->ExportMapOffset);
-				PackageInfo.Exports.SetNum((PackageSummary->ExportBundleEntriesOffset - PackageSummary->ExportMapOffset) / sizeof(FExportMapEntry));
-				for (int32 ExportIndex = 0; ExportIndex < PackageInfo.Exports.Num(); ++ExportIndex)
+				PackageInfo.CookedHeaderSize = PackageSummary->_Unused; // Was CookedHeaderSize;
+				PackageInfo.PackageName = PackageNameMap[PackageSummary->Name.GetIndex()].ToName(PackageSummary->Name.GetNumber());
+				PackageInfo.ImportedPublicExportHashes = MakeArrayView<const uint64>(reinterpret_cast<const uint64*>(PackageSummaryData + PackageSummary->ImportedPublicExportHashesOffset), (PackageSummary->ImportMapOffset - PackageSummary->ImportedPublicExportHashesOffset) / sizeof(uint64));
+				
+				const FPackageObjectIndex* ImportMap = reinterpret_cast<const FPackageObjectIndex*>(PackageSummaryData + PackageSummary->ImportMapOffset);
+				PackageInfo.Imports.SetNum((PackageSummary->ExportMapOffset - PackageSummary->ImportMapOffset) / sizeof(FPackageObjectIndex));
+				for (int32 ImportIndex = 0; ImportIndex < PackageInfo.Imports.Num(); ++ImportIndex)
 				{
-					const FExportMapEntry& ExportMapEntry = ExportMap[ExportIndex];
-					FIoStoreExport& Export = PackageInfo.Exports[ExportIndex];
-					Export.Name = PackageNameMap[ExportMapEntry.ObjectName.GetIndex()].ToName(ExportMapEntry.ObjectName.GetNumber());
-					Export.PublicExportHash = ExportMapEntry.PublicExportHash;
-					Export.OuterIndex = ExportMapEntry.OuterIndex;
-					Export.ClassIndex = ExportMapEntry.ClassIndex;
-					Export.SuperIndex = ExportMapEntry.SuperIndex;
-					Export.TemplateIndex = ExportMapEntry.TemplateIndex;
-					//Export.GlobalImportIndex = ExportMapEntry.GlobalImportIndex;
-					Export.SerialSize = ExportMapEntry.CookedSerialSize;
-					Export.SerialOffset = ExportMapEntry.CookedSerialOffset;
-					Export.ObjectFlags = ExportMapEntry.ObjectFlags;
-					Export.FilterFlags = ExportMapEntry.FilterFlags;
-					Export.Package = &PackageInfo;
+					FIoStoreImport& Import = PackageInfo.Imports[ImportIndex];
+					Import.GlobalImportIndex = ImportMap[ImportIndex];
 				}
+				
+				const FPackageStoreExportEntry* ExportEntry = ContainerInfo.StoreEntryMap.Find(PackageInfo.PackageId);
+				if (ExportEntry)
+				{
+					PackageInfo.DependencyPackages = ExportEntry->DependencyPackages;
+					const FExportMapEntry* ExportMap = reinterpret_cast<const FExportMapEntry*>(PackageSummaryData + PackageSummary->ExportMapOffset);
+					PackageInfo.Exports.SetNum((PackageSummary->ExportBundleEntriesOffset - PackageSummary->ExportMapOffset) / sizeof(FExportMapEntry));
+					for (int32 ExportIndex = 0; ExportIndex < PackageInfo.Exports.Num(); ++ExportIndex)
+					{
+						const FExportMapEntry& ExportMapEntry = ExportMap[ExportIndex];
+						FIoStoreExport& Export = PackageInfo.Exports[ExportIndex];
+						Export.Name = PackageNameMap[ExportMapEntry.ObjectName.GetIndex()].ToName(ExportMapEntry.ObjectName.GetNumber());
+						Export.PublicExportHash = ExportMapEntry.PublicExportHash;
+						Export.OuterIndex = ExportMapEntry.OuterIndex;
+						Export.ClassIndex = ExportMapEntry.ClassIndex;
+						Export.SuperIndex = ExportMapEntry.SuperIndex;
+						Export.TemplateIndex = ExportMapEntry.TemplateIndex;
+						//Export.GlobalImportIndex = ExportMapEntry.GlobalImportIndex;
+						Export.SerialSize = ExportMapEntry.CookedSerialSize;
+						Export.SerialOffset = ExportMapEntry.CookedSerialOffset;
+						Export.ObjectFlags = ExportMapEntry.ObjectFlags;
+						Export.FilterFlags = ExportMapEntry.FilterFlags;
+						Export.Package = &PackageInfo;
+					}
+				}
+
+				PackageInfo.AssetSummary = MakeShared<FAssetSummary>();
+				FPackageFileSummary& AssetPackageSummary = PackageInfo.AssetSummary->PackageSummary;
+				FMemory::Memzero(&AssetPackageSummary, sizeof(AssetPackageSummary));
+
+				AssetPackageSummary.Tag = PACKAGE_FILE_TAG;
+				//AssetPackageSummary.PackageFlags = PackageSummary->PackageFlags;
+				AssetPackageSummary.SetPackageFlags(PackageSummary->PackageFlags);
+				AssetPackageSummary.TotalHeaderSize = PackageSummary->_Unused; // was CookedHeaderSize;
+
+				// FNames
+				PackageInfo.AssetSummary->Names.SetNum(PackageNameMap.Num());
+				AssetPackageSummary.NameCount = PackageNameMap.Num();
+				AssetPackageSummary.NameOffset = 0;
+				for (int32 i = 0; i < PackageNameMap.Num(); ++i)
+				{
+					PackageInfo.AssetSummary->Names[i] = MakeShared<FName>(PackageNameMap[i].ToName(0));
+				}
+
+				// Imports
+				AssetPackageSummary.ImportCount = PackageInfo.Imports.Num();
+				AssetPackageSummary.ImportOffset = 0;
+				PackageInfo.AssetSummary->ObjectImports.SetNum(AssetPackageSummary.ImportCount);
+
+				// Exports
+				AssetPackageSummary.ExportCount = PackageInfo.Exports.Num();
+				AssetPackageSummary.ExportOffset = 0;
+				PackageInfo.AssetSummary->ObjectExports.SetNum(AssetPackageSummary.ExportCount);
 			}
-
-			PackageInfo.AssetSummary = MakeShared<FAssetSummary>();
-			FPackageFileSummary& AssetPackageSummary = PackageInfo.AssetSummary->PackageSummary;
-			FMemory::Memzero(&AssetPackageSummary, sizeof(AssetPackageSummary));
-
-			AssetPackageSummary.Tag = PACKAGE_FILE_TAG;
-			//AssetPackageSummary.PackageFlags = PackageSummary->PackageFlags;
-			AssetPackageSummary.SetPackageFlags(PackageSummary->PackageFlags);
-			AssetPackageSummary.TotalHeaderSize = PackageSummary->_Unused; // was CookedHeaderSize;
-
-			// FNames
-			PackageInfo.AssetSummary->Names.SetNum(PackageNameMap.Num());
-			AssetPackageSummary.NameCount = PackageNameMap.Num();
-			AssetPackageSummary.NameOffset = 0;
-			for (int32 i = 0; i < PackageNameMap.Num(); ++i)
-			{
-				PackageInfo.AssetSummary->Names[i] = MakeShared<FName>(PackageNameMap[i].ToName(0));
-			}
-
-			// Imports
-			AssetPackageSummary.ImportCount = PackageInfo.Imports.Num();
-			AssetPackageSummary.ImportOffset = 0;
-			PackageInfo.AssetSummary->ObjectImports.SetNum(AssetPackageSummary.ImportCount);
-
-			// Exports
-			AssetPackageSummary.ExportCount = PackageInfo.Exports.Num();
-			AssetPackageSummary.ExportOffset = 0;
-			PackageInfo.AssetSummary->ObjectExports.SetNum(AssetPackageSummary.ExportCount);
-
-			//const FExportBundleHeader* ExportBundleHeaders = reinterpret_cast<const FExportBundleHeader*>(PackageSummaryData + PackageSummary->ExportBundlesOffset);
-			//const FExportBundleEntry* ExportBundleEntries = reinterpret_cast<const FExportBundleEntry*>(ExportBundleHeaders + Job.PackageDesc->ExportBundleCount);
-			//uint64 CurrentExportOffset = PackageSummarySize;
-			//for (int32 ExportBundleIndex = 0; ExportBundleIndex < Job.PackageDesc->ExportBundleCount; ++ExportBundleIndex)
-			//{
-			//	TArray<FExportBundleEntryDesc>& ExportBundleDesc = Job.PackageDesc->ExportBundles.AddDefaulted_GetRef();
-			//	const FExportBundleHeader* ExportBundle = ExportBundleHeaders + ExportBundleIndex;
-			//	const FExportBundleEntry* BundleEntry = ExportBundleEntries + ExportBundle->FirstEntryIndex;
-			//	const FExportBundleEntry* BundleEntryEnd = BundleEntry + ExportBundle->EntryCount;
-			//	check(BundleEntry <= BundleEntryEnd);
-			//	while (BundleEntry < BundleEntryEnd)
-			//	{
-			//		FExportBundleEntryDesc& EntryDesc = ExportBundleDesc.AddDefaulted_GetRef();
-			//		EntryDesc.CommandType = FExportBundleEntry::EExportCommandType(BundleEntry->CommandType);
-			//		EntryDesc.LocalExportIndex = BundleEntry->LocalExportIndex;
-			//		EntryDesc.Export = &Job.PackageDesc->Exports[BundleEntry->LocalExportIndex];
-			//		if (BundleEntry->CommandType == FExportBundleEntry::ExportCommandType_Serialize)
-			//		{
-			//			EntryDesc.Export->SerialOffset = CurrentExportOffset;
-			//			CurrentExportOffset += EntryDesc.Export->SerialSize;
-
-			//			if (bIncludeExportHashes)
-			//			{
-			//				check(EntryDesc.Export->SerialOffset + EntryDesc.Export->SerialSize <= IoBuffer.ValueOrDie().DataSize());
-			//				FSHA1::HashBuffer(IoBuffer.ValueOrDie().Data() + EntryDesc.Export->SerialOffset, EntryDesc.Export->SerialSize, EntryDesc.Export->Hash.Hash);
-			//			}
-			//		}
-			//		++BundleEntry;
-			//	}
-			//}
 		}
 	}, ParallelForFlags);
 
@@ -1367,43 +1481,38 @@ void FIoStoreAnalyzer::OnExtractFiles()
 		}
 
 		IPlatformFile& PlatformFile = IPlatformFile::GetPlatformPhysical();
-		TUniquePtr<IFileHandle>	FileHandle(PlatformFile.OpenWrite(*OutputFilePath));
-		if (!FileHandle.IsValid())
-		{
-			TotalCompleteCount.IncrementExchange();
-			TotalErrorCount.IncrementExchange();
-			UpdateExtractProgress(TotalTotalCount, TotalCompleteCount, TotalErrorCount);
-			return;
-		}
-
 		bool bExtractSuccess = true;
 		const uint8* PackageSummaryData = IoBuffer.ValueOrDie().Data();
 		uint64 DataSize = IoBuffer.ValueOrDie().DataSize();
 		if (PackageInfo.ChunkType == EIoChunkType::ExportBundleData)
 		{
-			const FZenPackageSummary* PackageSummary = reinterpret_cast<const FZenPackageSummary*>(PackageSummaryData);
-			uint64 HeaderDataSize = PackageSummary->HeaderSize;
-			check(HeaderDataSize <= DataSize);
-			FString DestFileName = FPaths::ChangeExtension(OutputFilePath, TEXT(".uheader"));
-			if (!FileHandle->Write(PackageSummaryData, HeaderDataSize))
+			const FZenPackageSummary* PackageSummary = nullptr;
+			FString InvalidSummaryReason;
+			if (TryGetZenPackageSummary(PackageSummaryData, DataSize, PackageSummary, InvalidSummaryReason))
 			{
-				bExtractSuccess = false;
+				const uint64 HeaderDataSize = PackageSummary->HeaderSize;
+				const FString HeaderFilePath = FPaths::ChangeExtension(OutputFilePath, TEXT(".uheader"));
+				const FString ExportFilePath = FPaths::ChangeExtension(OutputFilePath, TEXT(".uexp"));
+
+				if (!WriteBufferToFile(PlatformFile, HeaderFilePath, PackageSummaryData, HeaderDataSize)
+					|| !WriteBufferToFile(PlatformFile, ExportFilePath, PackageSummaryData + HeaderDataSize, DataSize - HeaderDataSize))
+				{
+					bExtractSuccess = false;
+				}
 			}
-			DestFileName = FPaths::ChangeExtension(OutputFilePath, TEXT(".uexp"));
-			if (!FileHandle->Write(PackageSummaryData + HeaderDataSize, DataSize - HeaderDataSize))
+			else
 			{
-				bExtractSuccess = false;
+				UE_LOG(LogPakAnalyzer, Warning,
+					TEXT("Extracting malformed ExportBundleData as raw bytes for %s: %s"),
+					*OutputFilePath,
+					*InvalidSummaryReason);
+				bExtractSuccess = WriteBufferToFile(PlatformFile, OutputFilePath, PackageSummaryData, DataSize);
 			}
 		}
 		else
 		{
-			if (!FileHandle->Write(PackageSummaryData, DataSize))
-			{
-				bExtractSuccess = false;
-			}
+			bExtractSuccess = WriteBufferToFile(PlatformFile, OutputFilePath, PackageSummaryData, DataSize);
 		}
-
-		FileHandle->Flush();
 
 		if (bExtractSuccess)
 		{

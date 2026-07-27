@@ -152,7 +152,11 @@ uint32 FAssetParseThreadWorker::Run()
 					uint8* PersistantCompressionBuffer = NULL;
 					int64 CompressionBufferSize = 0;
 					const bool bHasRelativeCompressedChunkOffsets = PakVersion >= FPakInfo::PakFile_Version_RelativeChunkOffsets;
-
+					//// TODO:强制设置压缩格式
+					//if (File->CompressionMethod == "Unknown") 
+					//{
+					//	File->CompressionMethod = "Oodle";
+					//}
 					if (FExtractThreadWorker::UncompressCopyFile(Writer, *ReaderArchive, File->PakEntry, PersistantCompressionBuffer, CompressionBufferSize, AESKey, File->CompressionMethod, bHasRelativeCompressedChunkOffsets))
 					{
 						SerializeSuccess = true;

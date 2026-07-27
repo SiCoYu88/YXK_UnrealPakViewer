@@ -22,16 +22,70 @@ bool FUnrealAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TArr
 {
 	bool bResult = true;
 
-	if (PakAnalyzer)
+	TArray<FString> SharedDefaultAESKeys = InDefaultAESKeys;
+	if (SharedDefaultAESKeys.Num() < InPakPaths.Num())
 	{
-		bResult &= PakAnalyzer->LoadPakFiles(InPakPaths, InDefaultAESKeys);
+		SharedDefaultAESKeys.SetNum(InPakPaths.Num());
+	}
+
+	auto ApplySharedAESKey = [&SharedDefaultAESKeys](const FString& InSharedAESKey)
+	{
+		if (InSharedAESKey.IsEmpty())
+		{
+			return;
+		}
+
+		for (FString& DefaultAESKey : SharedDefaultAESKeys)
+		{
+			if (DefaultAESKey.IsEmpty())
+			{
+				DefaultAESKey = InSharedAESKey;
+			}
+		}
+	};
+
+	for (const FString& DefaultAESKey : SharedDefaultAESKeys)
+	{
+		if (!DefaultAESKey.IsEmpty())
+		{
+			ApplySharedAESKey(DefaultAESKey);
+			break;
+		}
+	}
+
+	bool bHasPakFiles = false;
+	bool bHasIoStoreFiles = false;
+	for (const FString& PakPath : InPakPaths)
+	{
+		if (PakPath.EndsWith(TEXT(".pak"), ESearchCase::IgnoreCase))
+		{
+			bHasPakFiles = true;
+		}
+		else if (PakPath.EndsWith(TEXT(".ucas"), ESearchCase::IgnoreCase))
+		{
+			bHasIoStoreFiles = true;
+		}
+	}
+
+	if (PakAnalyzer && bHasPakFiles)
+	{
+		bResult &= PakAnalyzer->LoadPakFiles(InPakPaths, SharedDefaultAESKeys);
 		PakTreeRoots = PakAnalyzer->GetPakTreeRootNode();
 		PakFileSummaries = PakAnalyzer->GetPakFileSumary();
+
+		for (const FPakFileSumaryPtr& Summary : PakAnalyzer->GetPakFileSumary())
+		{
+			if (Summary.IsValid() && !Summary->DecryptAESKeyStr.IsEmpty())
+			{
+				ApplySharedAESKey(Summary->DecryptAESKeyStr);
+				break;
+			}
+		}
 	}
 	
-	if (IoStoreAnalyzer)
+	if (IoStoreAnalyzer && bHasIoStoreFiles)
 	{
-		bResult &= IoStoreAnalyzer->LoadPakFiles(InPakPaths, InDefaultAESKeys, PakAnalyzer ? PakAnalyzer->GetPakFileSumary().Num() : 0);
+		bResult &= IoStoreAnalyzer->LoadPakFiles(InPakPaths, SharedDefaultAESKeys, PakAnalyzer ? PakAnalyzer->GetPakFileSumary().Num() : 0);
 		PakTreeRoots += IoStoreAnalyzer->GetPakTreeRootNode();
 		PakFileSummaries += IoStoreAnalyzer->GetPakFileSumary();
 	}

@@ -54,7 +54,7 @@ FPakTreeEntryPtr FPakAnalyzer::LoadPakFile(const FString& InPakPath, const FStri
 		return nullptr;
 	}
 
-	FString DecryptAESKey;
+	FString DecryptAESKey = InDefaultAESKey;
 	if (!PreLoadPak(InPakPath, InDefaultAESKey, DecryptAESKey))
 	{
 		UE_LOG(LogPakAnalyzer, Error, TEXT("Load pak file failed! Pre load pak file failed! Path: %s."), *InPakPath);
@@ -89,10 +89,7 @@ FPakTreeEntryPtr FPakAnalyzer::LoadPakFile(const FString& InPakPath, const FStri
 	Summary->PakFilePath = InPakPath;
 	Summary->PakFileSize = PakFilePtr->TotalSize();
 	Summary->DecryptAESKeyStr = DecryptAESKey;
-	if (!FBase64::Decode(*DecryptAESKey, DecryptAESKey.Len(), Summary->DecryptAESKey.Key))
-	{
-		Summary->DecryptAESKey.Reset();
-	}
+	DecodeAESKey(Summary->DecryptAESKeyStr, Summary->DecryptAESKey, false);
 
 	TArray<FString> Methods;
 	for (const FName& Name : Summary->PakInfo.CompressionMethods)
@@ -118,6 +115,18 @@ FPakTreeEntryPtr FPakAnalyzer::LoadPakFile(const FString& InPakPath, const FStri
 	{
 		const FString& Filename = *It.TryGetFilename();
 		Records.Add({ It.Info(), Filename });
+	}
+
+	const bool bHasEncryptedFiles = Records.ContainsByPredicate([](const FPakEntryWithFilename& Record)
+	{
+		return Record.Entry.IsEncrypted();
+	});
+	if (bHasEncryptedFiles && !Summary->DecryptAESKey.IsValid())
+	{
+		if (!RequestAESKey(InPakPath, Summary->PakInfo.EncryptionKeyGuid, Summary->DecryptAESKeyStr, Summary->DecryptAESKey))
+		{
+			UE_LOG(LogPakAnalyzer, Warning, TEXT("Pak contains encrypted files but no valid AES key was provided. Encrypted file contents will be skipped. Path: %s"), *InPakPath);
+		}
 	}
 
 	{
@@ -163,6 +172,7 @@ bool FPakAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TArray<
 {
 	TArray<FString> PakFiles;
 	TArray<FString> UsedDefaultAESKeys;
+	FString SharedDefaultAESKey;
 	IPlatformFile& PlatformFile = IPlatformFile::GetPlatformPhysical();
 	
 	for (int32 i = 0; i < InPakPaths.Num(); ++i)
@@ -170,8 +180,18 @@ bool FPakAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TArray<
 		const FString& PakPath = InPakPaths[i];
 		if (PlatformFile.FileExists(*PakPath) && PakPath.EndsWith(".pak"))
 		{
+			FString DefaultAESKey = InDefaultAESKeys.IsValidIndex(i) ? InDefaultAESKeys[i] : TEXT("");
+			if (DefaultAESKey.IsEmpty() && !SharedDefaultAESKey.IsEmpty())
+			{
+				DefaultAESKey = SharedDefaultAESKey;
+			}
+			else if (!DefaultAESKey.IsEmpty() && SharedDefaultAESKey.IsEmpty())
+			{
+				SharedDefaultAESKey = DefaultAESKey;
+			}
+
 			PakFiles.Add(PakPath);
-			UsedDefaultAESKeys.Add(InDefaultAESKeys.IsValidIndex(i) ? InDefaultAESKeys[i] : TEXT(""));
+			UsedDefaultAESKeys.Add(DefaultAESKey);
 		}
 	}
 
@@ -187,10 +207,21 @@ bool FPakAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TArray<
 
 	for (int32 i = 0; i < PakFiles.Num(); ++i)
 	{
-		FPakTreeEntryPtr PakTreeRoot = LoadPakFile(PakFiles[i], DefaultAESKeys.IsValidIndex(i) ? DefaultAESKeys[i] : TEXT(""));
+		FString DefaultAESKey = DefaultAESKeys.IsValidIndex(i) ? DefaultAESKeys[i] : TEXT("");
+		if (DefaultAESKey.IsEmpty() && !SharedDefaultAESKey.IsEmpty())
+		{
+			DefaultAESKey = SharedDefaultAESKey;
+		}
+
+		const int32 SummaryCountBeforeLoad = PakFileSummaries.Num();
+		FPakTreeEntryPtr PakTreeRoot = LoadPakFile(PakFiles[i], DefaultAESKey);
 		if (PakTreeRoot.IsValid())
 		{
 			PakTreeRoots.Add(PakTreeRoot);
+			if (PakFileSummaries.IsValidIndex(SummaryCountBeforeLoad) && !PakFileSummaries[SummaryCountBeforeLoad]->DecryptAESKeyStr.IsEmpty())
+			{
+				SharedDefaultAESKey = PakFileSummaries[SummaryCountBeforeLoad]->DecryptAESKeyStr;
+			}
 		}
 	}
 
@@ -299,6 +330,13 @@ bool FPakAnalyzer::LoadAssetRegistryFromPak(FPakFile* InPakFile, FPakFileEntryPt
 		return false;
 	}
 	
+	const FPakEntry& EntryInfo = InPakFileEntry->PakEntry;
+	if (EntryInfo.IsEncrypted() && !DecryptAESKey.IsValid())
+	{
+		UE_LOG(LogPakAnalyzer, Warning, TEXT("Skip encrypted AssetRegistry.bin because AES key is missing. Pak: %s"), *InPakFile->GetFilename());
+		return false;
+	}
+
 	const bool bHasRelativeCompressedChunkOffsets = InPakFile->GetInfo().Version >= FPakInfo::PakFile_Version_RelativeChunkOffsets;
 	
 	const int64 BufferSize = 8 * 1024 * 1024; // 8MB buffer for extracting
@@ -307,7 +345,6 @@ bool FPakAnalyzer::LoadAssetRegistryFromPak(FPakFile* InPakFile, FPakFileEntryPt
 	int64 CompressionBufferSize = 0;
 	
 	bool bReadResult = true;
-	const FPakEntry& EntryInfo = InPakFileEntry->PakEntry;
 	
 	FArrayReader ContentReader;
 	ContentReader.AddZeroed(InPakFileEntry->PakEntry.UncompressedSize);
@@ -335,6 +372,17 @@ bool FPakAnalyzer::LoadAssetRegistryFromPak(FPakFile* InPakFile, FPakFileEntryPt
 	if (!bReadResult)
 	{
 		return false;
+	}
+
+	if (EntryInfo.IsEncrypted())
+	{
+		FSHAHash ActualHash;
+		FSHA1::HashBuffer(ContentReader.GetData(), ContentReader.Num(), ActualHash.Hash);
+		if (FMemory::Memcmp(ActualHash.Hash, EntryInfo.Hash, sizeof(EntryInfo.Hash)) != 0)
+		{
+			UE_LOG(LogPakAnalyzer, Warning, TEXT("Skip encrypted AssetRegistry.bin because AES key is incorrect. Pak: %s"), *InPakFile->GetFilename());
+			return false;
+		}
 	}
 	
 	const bool bLoadResult = LoadAssetRegistry(ContentReader);
@@ -394,7 +442,7 @@ bool FPakAnalyzer::PreLoadPak(const FString& InPakPath, const FString& InDefault
 		return false;
 	}
 
-	if (Info.EncryptionKeyGuid.IsValid() || Info.bEncryptedIndex)
+	if (Info.bEncryptedIndex)
 	{
 		OutDecryptKey = InDefaultAESKey;
 		bShouldLoad = InDefaultAESKey.IsEmpty() ? false : TryDecryptPak(Reader, Info, InDefaultAESKey, false);
@@ -426,6 +474,92 @@ bool FPakAnalyzer::PreLoadPak(const FString& InPakPath, const FString& InDefault
 	return bShouldLoad;
 }
 
+bool FPakAnalyzer::DecodeAESKey(const FString& InKey, FAES::FAESKey& OutAESKey, bool bShowWarning)
+{
+	OutAESKey.Reset();
+
+	if (InKey.IsEmpty())
+	{
+		return false;
+	}
+
+	TArray<uint8> DecodedBuffer;
+	if (!FBase64::Decode(InKey, DecodedBuffer))
+	{
+		UE_LOG(LogPakAnalyzer, Error, TEXT("AES encryption key base64[%s] is not base64 format!"), *InKey);
+
+		if (bShowWarning)
+		{
+			FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(FString::Printf(TEXT("AES encryption key[%s] is not base64 format!"), *InKey));
+		}
+
+		return false;
+	}
+
+	if (DecodedBuffer.Num() != FAES::FAESKey::KeySize)
+	{
+		UE_LOG(LogPakAnalyzer, Error, TEXT("AES encryption key base64[%s] can not decode to %d bytes long!"), *InKey, FAES::FAESKey::KeySize);
+
+		if (bShowWarning)
+		{
+			FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(FString::Printf(TEXT("AES encryption key base64[%s] can not decode to %d bytes long!"), *InKey, FAES::FAESKey::KeySize));
+		}
+
+		return false;
+	}
+
+	FMemory::Memcpy(OutAESKey.Key, DecodedBuffer.GetData(), FAES::FAESKey::KeySize);
+	if (!OutAESKey.IsValid())
+	{
+		UE_LOG(LogPakAnalyzer, Error, TEXT("AES encryption key base64[%s] is empty!"), *InKey);
+
+		if (bShowWarning)
+		{
+			FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(FString::Printf(TEXT("AES encryption key base64[%s] is empty!"), *InKey));
+		}
+
+		OutAESKey.Reset();
+		return false;
+	}
+
+	return true;
+}
+
+bool FPakAnalyzer::RequestAESKey(const FString& InPakPath, const FGuid& InEncryptionKeyGuid, FString& OutDecryptKey, FAES::FAESKey& OutAESKey)
+{
+	OutAESKey.Reset();
+	OutDecryptKey.Empty();
+
+	if (!FPakAnalyzerDelegates::OnGetAESKey.IsBound())
+	{
+		UE_LOG(LogPakAnalyzer, Error, TEXT("Can't open encrypted pak content without OnGetAESKey bound!"));
+		FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(TEXT("Can't open encrypted pak content without OnGetAESKey bound!"));
+		return false;
+	}
+
+	bool bCancel = true;
+	do
+	{
+		const FString InputKey = FPakAnalyzerDelegates::OnGetAESKey.Execute(InPakPath, InEncryptionKeyGuid, bCancel);
+		if (!bCancel && DecodeAESKey(InputKey, OutAESKey, true))
+		{
+			OutDecryptKey = InputKey;
+			UE_LOG(LogPakAnalyzer, Log, TEXT("Use AES encryption key base64[%s]."), *InputKey);
+
+			if (InEncryptionKeyGuid.IsValid())
+			{
+				FCoreDelegates::GetRegisterEncryptionKeyMulticastDelegate().Broadcast(InEncryptionKeyGuid, OutAESKey);
+			}
+
+			return true;
+		}
+	} while (!bCancel);
+
+	OutAESKey.Reset();
+	OutDecryptKey.Empty();
+	return false;
+}
+
 bool FPakAnalyzer::ValidateEncryptionKey(TArray<uint8>& IndexData, const FSHAHash& InExpectedHash, const FAES::FAESKey& InAESKey)
 {
 	FAES::DecryptData(IndexData.GetData(), IndexData.Num(), InAESKey);
@@ -439,40 +573,11 @@ bool FPakAnalyzer::ValidateEncryptionKey(TArray<uint8>& IndexData, const FSHAHas
 bool FPakAnalyzer::TryDecryptPak(FArchive* InReader, const FPakInfo& InPakInfo, const FString& InKey, bool bShowWarning)
 {
 	const FString KeyString = InKey;
-	bool bShouldLoad = true;
-
 	FAES::FAESKey AESKey;
-
-	TArray<uint8> DecodedBuffer;
-	if (!FBase64::Decode(KeyString, DecodedBuffer))
-	{
-		UE_LOG(LogPakAnalyzer, Error, TEXT("AES encryption key base64[%s] is not base64 format!"), *KeyString);
-
-		if (bShowWarning)
-		{
-			FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(FString::Printf(TEXT("AES encryption key[%s] is not base64 format!"), *KeyString));
-		}
-		
-		bShouldLoad = false;
-	}
-
-	// Error checking
-	if (bShouldLoad && DecodedBuffer.Num() != FAES::FAESKey::KeySize)
-	{
-		UE_LOG(LogPakAnalyzer, Error, TEXT("AES encryption key base64[%s] can not decode to %d bytes long!"), *KeyString, FAES::FAESKey::KeySize);
-
-		if (bShowWarning)
-		{
-			FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(FString::Printf(TEXT("AES encryption key base64[%s] can not decode to %d bytes long!"), *KeyString, FAES::FAESKey::KeySize));
-		}
-		
-		bShouldLoad = false;
-	}
+	bool bShouldLoad = DecodeAESKey(KeyString, AESKey, bShowWarning);
 
 	if (bShouldLoad)
 	{
-		FMemory::Memcpy(AESKey.Key, DecodedBuffer.GetData(), FAES::FAESKey::KeySize);
-
 		TArray<uint8> PrimaryIndexData;
 		InReader->Seek(InPakInfo.IndexOffset);
 		PrimaryIndexData.SetNum(InPakInfo.IndexSize);

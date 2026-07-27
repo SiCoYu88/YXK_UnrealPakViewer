@@ -394,6 +394,21 @@ void SMainWindow::OnLoadPakFailed(const FString& InReason)
 
 FString SMainWindow::OnGetAESKey(const FString& InPakPath, const FGuid& PakGuid, bool& bCancel)
 {
+	if (bCancelCurrentLoadAESKeyRequests)
+	{
+		bCancel = true;
+		return TEXT("");
+	}
+
+	const FString FullPath = FPaths::ConvertRelativePathToFull(InPakPath);
+	if (!CurrentLoadAESKey.IsEmpty() && !AutoAppliedAESKeyPaths.Contains(FullPath))
+	{
+		AutoAppliedAESKeyPaths.Add(FullPath);
+		AESKeyCaches.Add(FullPath, CurrentLoadAESKey);
+		bCancel = false;
+		return CurrentLoadAESKey;
+	}
+
 	FString EncryptionKey = TEXT("");
 	bCancel = true;
 
@@ -404,6 +419,25 @@ FString SMainWindow::OnGetAESKey(const FString& InPakPath, const FGuid& PakGuid,
 		.OnConfirm_Lambda([&EncryptionKey, &bCancel](const FString& InEncryptionKey) { EncryptionKey = InEncryptionKey; bCancel = false; });
 
 	FSlateApplication::Get().AddModalWindow(KeyInputWindow.ToSharedRef(), SharedThis(this), false);
+
+	if (bCancel)
+	{
+		bCancelCurrentLoadAESKeyRequests = true;
+		CurrentLoadAESKey.Empty();
+		return TEXT("");
+	}
+
+	if (!EncryptionKey.IsEmpty())
+	{
+		if (!CurrentLoadAESKey.Equals(EncryptionKey, ESearchCase::CaseSensitive))
+		{
+			AutoAppliedAESKeyPaths.Empty();
+		}
+
+		CurrentLoadAESKey = EncryptionKey;
+		AutoAppliedAESKeyPaths.Add(FullPath);
+		AESKeyCaches.Add(FullPath, EncryptionKey);
+	}
 
 	return EncryptionKey;
 }
@@ -543,13 +577,41 @@ void SMainWindow::LoadPakFile(const TArray<FString>& PakFilePaths)
 {
 	static const int32 MAX_RECENT_FILE_COUNT = 30;
 
+	CurrentLoadAESKey.Empty();
+	AutoAppliedAESKeyPaths.Empty();
+	bCancelCurrentLoadAESKeyRequests = false;
+	for (const FString& PakFilePath : PakFilePaths)
+	{
+		const FString FirstCachedAESKey = FindExistingAESKey(FPaths::ConvertRelativePathToFull(PakFilePath));
+		if (!FirstCachedAESKey.IsEmpty())
+		{
+			CurrentLoadAESKey = FirstCachedAESKey;
+			break;
+		}
+	}
+
 	TArray<FString> PakFiles;
 	TArray<FString> CachedAESKeys;
 	for (const FString& PakFilePath : PakFilePaths)
 	{
 		const FString FullPath = FPaths::ConvertRelativePathToFull(PakFilePath);
+		FString CachedAESKey = FindExistingAESKey(FullPath);
+		if (CachedAESKey.IsEmpty() && !CurrentLoadAESKey.IsEmpty())
+		{
+			CachedAESKey = CurrentLoadAESKey;
+		}
+		else if (!CachedAESKey.IsEmpty() && CurrentLoadAESKey.IsEmpty())
+		{
+			CurrentLoadAESKey = CachedAESKey;
+		}
+
+		if (!CachedAESKey.IsEmpty())
+		{
+			AutoAppliedAESKeyPaths.Add(FullPath);
+		}
+
 		PakFiles.Add(FullPath);
-		CachedAESKeys.Add(FindExistingAESKey(FullPath));
+		CachedAESKeys.Add(CachedAESKey);
 	}
 
 	if (PakFiles.Num() <= 0)

@@ -223,6 +223,12 @@ bool FExtractThreadWorker::BufferedCopyFile(FArchive& Dest, FArchive& Source, co
 		Source.Serialize(Buffer, SizeToRead);
 		if (Entry.IsEncrypted())
 		{
+			if (!InKey.IsValid())
+			{
+				UE_LOG(LogPakAnalyzer, Error, TEXT("Decrypt encrypted file failed: missing AES key."));
+				return false;
+			}
+
 			FAES::DecryptData((uint8*)Buffer, SizeToRead, InKey);
 		}
 		Dest.Serialize(Buffer, SizeToCopy);
@@ -266,6 +272,12 @@ bool FExtractThreadWorker::UncompressCopyFile(FArchive& Dest, FArchive& Source, 
 
 		if (Entry.IsEncrypted())
 		{
+			if (!InKey.IsValid())
+			{
+				UE_LOG(LogPakAnalyzer, Error, TEXT("Decrypt encrypted compressed file failed: missing AES key."));
+				return false;
+			}
+
 			FAES::DecryptData(PersistentBuffer, SizeToRead, InKey);
 		}
 

@@ -78,4 +78,7 @@ protected:
 
 	TArray<FString> RecentFiles;
 	TMap<FString, FString> AESKeyCaches;
+	FString CurrentLoadAESKey;
+	TSet<FString> AutoAppliedAESKeyPaths;
+	bool bCancelCurrentLoadAESKeyRequests = false;
 };
