@@ -1024,7 +1024,7 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 			}
 			else
 			{
-				DependencyPackage->PackageName = *FString::Printf(TEXT("Missing package: 0x%X, may be in other ucas!"), PackageInfo.DependencyPackages[i].ValueForDebugging());
+				DependencyPackage->PackageName = *FString::Printf(TEXT("Missing package: 0x%llX, may be in other ucas!"), PackageInfo.DependencyPackages[i].Value());
 			}
 
 			PackageInfo.AssetSummary->DependencyList[i] = DependencyPackage;
