@@ -57,6 +57,7 @@ protected:
 	// File List View - Class Filter
 	TSharedRef<SWidget> OnBuildClassFilterMenu();
 	TSharedRef<SWidget> OnBuildPakFilterMenu();
+	TSharedRef<SWidget> OnBuildSizeFilterMenu();
 
 	void OnShowAllClassesExecute();
 	bool IsShowAllClassesChecked() const;
@@ -69,6 +70,11 @@ protected:
 	void OnTogglePakExecute(int32 InPakIndex);
 	bool IsPakFilterChecked(int32 InPakIndex) const;
 	void FillPaksFilter();
+
+	void OnShowAllSizesExecute();
+	bool IsShowAllSizesChecked() const;
+	void OnToggleSizeExecute(int32 InSizeIndex);
+	bool IsSizeFilterChecked(int32 InSizeIndex) const;
 
 	////////////////////////////////////////////////////////////////////////////////////////////////////
 	// File List View - Columns
@@ -161,4 +167,5 @@ protected:
 		FName PakName;
 	};
 	TArray<FPakFilterInfo> PakFilterMap;
+	TArray<bool> SizeFilterMap = { true, true, true, true, true, true, true, true };
 };

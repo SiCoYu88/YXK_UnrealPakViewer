@@ -531,6 +531,22 @@ void SPakFileView::Construct(const FArguments& InArgs)
 						]
 					]
 
+					+ SHorizontalBox::Slot().Padding(0.f, 0.f, 5.f, 0.f).VAlign(VAlign_Center)
+					[
+						SNew(SComboButton)
+						.ForegroundColor(FLinearColor::White)
+						.ContentPadding(0)
+						.ToolTipText(LOCTEXT("SizeFilterToolTip", "Filter files by original size."))
+						.OnGetMenuContent(this, &SPakFileView::OnBuildSizeFilterMenu)
+						.HasDownArrow(true)
+						.ContentPadding(FMargin(1.0f, 1.0f, 1.0f, 0.0f))
+						.ButtonContent()
+						[
+							SNew(STextBlock)
+							.Text(LOCTEXT("SizeFilter", "Size Filter")).ColorAndOpacity(FLinearColor::Green).ShadowOffset(FVector2D(1.f, 1.f))
+						]
+					]
+
 					+ SHorizontalBox::Slot()
 					[
 						SNew(SHorizontalBox)
@@ -606,7 +622,7 @@ void SPakFileView::Tick(const FGeometry& AllottedGeometry, const double InCurren
 					IndexFilterMap.Add(i, PakFilterMap[i].bShow);
 				}
 
-				InnderTask->SetWorkInfo(CurrentSortedColumn, CurrentSortMode, CurrentSearchText, ClassFilterMap, IndexFilterMap);
+				InnderTask->SetWorkInfo(CurrentSortedColumn, CurrentSortMode, CurrentSearchText, ClassFilterMap, IndexFilterMap, SizeFilterMap);
 				SortAndFilterTask->StartBackgroundTask();
 			}
 		}
@@ -928,6 +944,56 @@ TSharedRef<SWidget> SPakFileView::OnBuildPakFilterMenu()
 	return MenuBuilder.MakeWidget();
 }
 
+TSharedRef<SWidget> SPakFileView::OnBuildSizeFilterMenu()
+{
+	FMenuBuilder MenuBuilder(/*bInShouldCloseWindowAfterMenuSelection=*/true, nullptr);
+
+	MenuBuilder.BeginSection("FileViewShowAllSizes", LOCTEXT("QuickFilterHeading", "Quick Filter"));
+	{
+		MenuBuilder.AddMenuEntry(
+			LOCTEXT("ShowAllSizes", "Show/Hide All"),
+			LOCTEXT("ShowAllSizes_Tooltip", "Change filtering to show/hide all file sizes"),
+			FSlateIcon(),
+			FUIAction(FExecuteAction::CreateSP(this, &SPakFileView::OnShowAllSizesExecute),
+				FCanExecuteAction(),
+				FIsActionChecked::CreateSP(this, &SPakFileView::IsShowAllSizesChecked)),
+			NAME_None,
+			EUserInterfaceActionType::ToggleButton
+		);
+	}
+	MenuBuilder.EndSection();
+
+	const FText SizeLabels[] =
+	{
+		LOCTEXT("SizeUpTo1MB", "Up to 1 MB"),
+		LOCTEXT("Size1To4MB", "1 - 4 MB"),
+		LOCTEXT("Size4To8MB", "4 - 8 MB"),
+		LOCTEXT("Size8To16MB", "8 - 16 MB"),
+		LOCTEXT("Size16To32MB", "16 - 32 MB"),
+		LOCTEXT("Size32To64MB", "32 - 64 MB"),
+		LOCTEXT("Size64To128MB", "64 - 128 MB"),
+		LOCTEXT("SizeOver128MB", "Over 128 MB")
+	};
+
+	MenuBuilder.BeginSection("FileViewSizeEntries", LOCTEXT("SizesHeading", "Sizes"));
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(SizeLabels); ++Index)
+	{
+		MenuBuilder.AddMenuEntry(
+			SizeLabels[Index],
+			FText::Format(LOCTEXT("Size_Tooltip", "Filter the File View to show/hide files sized {0}"), SizeLabels[Index]),
+			FSlateIcon(),
+			FUIAction(FExecuteAction::CreateSP(this, &SPakFileView::OnToggleSizeExecute, Index),
+				FCanExecuteAction(),
+				FIsActionChecked::CreateSP(this, &SPakFileView::IsSizeFilterChecked, Index)),
+			NAME_None,
+			EUserInterfaceActionType::ToggleButton
+		);
+	}
+	MenuBuilder.EndSection();
+
+	return MenuBuilder.MakeWidget();
+}
+
 void SPakFileView::OnShowAllClassesExecute()
 {
 	const bool bIsShowAll = IsShowAllClassesChecked();
@@ -1048,6 +1114,44 @@ void SPakFileView::FillPaksFilter()
 			PakFilterMap[i] = Info;
 		}
 	}
+}
+
+void SPakFileView::OnShowAllSizesExecute()
+{
+	const bool bIsShowAll = IsShowAllSizesChecked();
+	for (bool& bShow : SizeFilterMap)
+	{
+		bShow = !bIsShowAll;
+	}
+
+	MarkDirty(true);
+}
+
+bool SPakFileView::IsShowAllSizesChecked() const
+{
+	for (const bool bShow : SizeFilterMap)
+	{
+		if (!bShow)
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+void SPakFileView::OnToggleSizeExecute(int32 InSizeIndex)
+{
+	if (SizeFilterMap.IsValidIndex(InSizeIndex))
+	{
+		SizeFilterMap[InSizeIndex] = !SizeFilterMap[InSizeIndex];
+		MarkDirty(true);
+	}
+}
+
+bool SPakFileView::IsSizeFilterChecked(int32 InSizeIndex) const
+{
+	return SizeFilterMap.IsValidIndex(InSizeIndex) && SizeFilterMap[InSizeIndex];
 }
 
 void SPakFileView::InitializeAndShowHeaderColumns()

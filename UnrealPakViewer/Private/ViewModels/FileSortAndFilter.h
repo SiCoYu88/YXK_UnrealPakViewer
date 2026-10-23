@@ -25,7 +25,7 @@ public:
 	}
 
 	void DoWork();
-	void SetWorkInfo(FName InSortedColumn, EColumnSortMode::Type InSortMode, const FString& InSearchText, const TMap<FName, bool>& InClassFilterMap, const TMap<int32, bool>& InIndexFilterMap);
+	void SetWorkInfo(FName InSortedColumn, EColumnSortMode::Type InSortMode, const FString& InSearchText, const TMap<FName, bool>& InClassFilterMap, const TMap<int32, bool>& InIndexFilterMap, const TArray<bool>& InSizeFilterMap);
 	FOnSortAndFilterFinished& GetOnSortAndFilterFinishedDelegate() { return OnWorkFinished; }
 
 	FORCEINLINE TStatId GetStatId() const
@@ -50,4 +50,5 @@ protected:
 
 	TMap<FName, bool> ClassFilterMap;
 	TMap<int32, bool> IndexFilterMap;
+	TArray<bool> SizeFilterMap;
 };
