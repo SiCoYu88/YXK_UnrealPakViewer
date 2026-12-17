@@ -28,21 +28,25 @@ public:
 	{
 	}
 
-	FArchive& operator<<(FName& InName)
+	FArchive& operator<<(FName& InName) override
 	{
 		FArchive& Ar = *this;
-		int32 NameIndex;
+		int32 NameIndex = INDEX_NONE;
 		Ar << NameIndex;
 		int32 Number = 0;
 		Ar << Number;
 
-		if (NameMap.IsValidIndex(NameIndex))
+		if (!Ar.IsError() && NameMap.IsValidIndex(NameIndex) && Number >= 0)
 		{
 			// if the name wasn't loaded (because it wasn't valid in this context)
 			FNameEntryId MappedName = NameMap[NameIndex];
 
 			// simply create the name from the NameMap's name and the serialized instance number
 			InName = FName::CreateFromDisplayId(MappedName, Number);
+		}
+		else
+		{
+			Ar.SetError();
 		}
 
 		return Ar;
@@ -52,24 +56,63 @@ protected:
 	const TArray<FNameEntryId>& NameMap;
 };
 
-template<class T>
-FString FindFullPath(const TArray<T>& InMaps, int32 Index, const FString& InPathSpliter = TEXT("/"))
+static bool FindFullPath(const TArray<FObjectImport>& Imports, const TArray<FObjectExport>& Exports,
+	FPackageIndex Index, const TCHAR* Separator, FName& OutPath)
 {
-	if (!InMaps.IsValidIndex(Index))
+	// Outer references can cross between the two tables. Avoid recursion on cyclic or deep chains.
+	TArray<FPackageIndex, TInlineAllocator<8>> Visited;
+	FString Path;
+	while (!Index.IsNull())
 	{
-		return TEXT("Invalid");
+		if (Visited.Contains(Index))
+		{
+			return false;
+		}
+		Visited.Add(Index);
+
+		FName Name;
+		if (Index.IsImport() && Imports.IsValidIndex(Index.ToImport()))
+		{
+			const FObjectImport& Object = Imports[Index.ToImport()];
+			Name = Object.ObjectName;
+			Index = Object.OuterIndex;
+		}
+		else if (Index.IsExport() && Exports.IsValidIndex(Index.ToExport()))
+		{
+			const FObjectExport& Object = Exports[Index.ToExport()];
+			Name = Object.ObjectName;
+			Index = Object.OuterIndex;
+		}
+		else
+		{
+			return false;
+		}
+
+		Path = Path.IsEmpty() ? Name.ToString() : Name.ToString() + Separator + Path;
+		if (Path.Len() >= NAME_SIZE)
+		{
+			return false;
+		}
 	}
 
-	const T& Object = InMaps[Index];
-	FString ObjectPath = Object.ObjectName.ToString();
+	OutPath = *Path;
+	return true;
+}
 
-	if (!Object.OuterIndex.IsNull())
+static bool IsValidDependencyRange(const FObjectExport& Export, int32 NumDependencies)
+{
+	const int32 First = Export.FirstExportDependency;
+	const int32 A = Export.SerializationBeforeSerializationDependencies;
+	const int32 B = Export.CreateBeforeSerializationDependencies;
+	const int32 C = Export.SerializationBeforeCreateDependencies;
+	const int32 D = Export.CreateBeforeCreateDependencies;
+	if (A < 0 || B < 0 || C < 0 || D < 0)
 	{
-		const FString ParentObjectPath = FindFullPath(InMaps, Object.OuterIndex.IsImport() ? Object.OuterIndex.ToImport() : Object.OuterIndex.ToExport(), InPathSpliter);
-		ObjectPath = ParentObjectPath + InPathSpliter + ObjectPath;
+		return false;
 	}
 
-	return ObjectPath;
+	const int64 Count = int64(A) + B + C + D;
+	return First == INDEX_NONE ? Count == 0 : First >= 0 && First + Count <= NumDependencies;
 }
 
 FAssetParseThreadWorker::FAssetParseThreadWorker()
@@ -94,7 +137,7 @@ uint32 FAssetParseThreadWorker::Run()
 	FCriticalSection Mutex;
 	const static bool bForceSingleThread = false;
 	const int32 TotalCount = Files.Num();
-	
+
 	TMultiMap<FName, FName> DependsMap;
 	TMap<FName, FName> ClassMap;
 
@@ -126,6 +169,11 @@ uint32 FAssetParseThreadWorker::Run()
 		else
 		{
 			FArchive* ReaderArchive = IFileManager::Get().CreateFileReader(*PakFilePath);
+			if (!ReaderArchive)
+			{
+				UE_LOG(LogPakAnalyzer, Warning, TEXT("Cannot open %s to parse %s"), *PakFilePath, *File->Path);
+				return;
+			}
 			ReaderArchive->Seek(File->PakEntry.Offset);
 
 			FPakEntry EntryInfo;
@@ -153,7 +201,7 @@ uint32 FAssetParseThreadWorker::Run()
 					int64 CompressionBufferSize = 0;
 					const bool bHasRelativeCompressedChunkOffsets = PakVersion >= FPakInfo::PakFile_Version_RelativeChunkOffsets;
 					//// TODO:强制设置压缩格式
-					//if (File->CompressionMethod == "Unknown") 
+					//if (File->CompressionMethod == "Unknown")
 					//{
 					//	File->CompressionMethod = "Oodle";
 					//}
@@ -170,267 +218,279 @@ uint32 FAssetParseThreadWorker::Run()
 			delete ReaderArchive;
 		}
 
-		if (SerializeSuccess)
+		auto SkipAsset = [&](const TCHAR* Reason)
 		{
-			if (!File->AssetSummary.IsValid())
+			UE_LOG(LogPakAnalyzer, Warning, TEXT("Skipping metadata for %s (%s) in %s"), *File->Path, Reason, *PakFilePath);
+		};
+		if (!SerializeSuccess)
+		{
+			SkipAsset(TEXT("read failed"));
+			return;
+		}
+
+		// Only publish complete metadata. Keep any registry information if parsing fails.
+		FAssetSummaryPtr Parsed = MakeShared<FAssetSummary>();
+		FPackageFileSummary& Package = Parsed->PackageSummary;
+		TArray<FNameEntryId> NameMap;
+		FAssetParseMemoryReader Reader(NameMap, FileBuffer);
+		Reader << Package;
+
+		const auto TableFits = [&Reader](int32 Offset, int32 Count, int32 MinEntrySize)
+		{
+			return Count == 0 || (Count > 0 && Offset >= 0 && int64(Offset) + int64(Count) * MinEntrySize <= Reader.TotalSize());
+		};
+		if (Reader.IsError() || Package.Tag != PACKAGE_FILE_TAG || Package.TotalHeaderSize <= 0
+			|| !TableFits(Package.NameOffset, Package.NameCount, 4)
+			|| !TableFits(Package.ExportOffset, Package.ExportCount, 32)
+			|| !TableFits(Package.ImportOffset, Package.ImportCount, 28)
+			|| (Package.PreloadDependencyCount != INDEX_NONE &&
+				!TableFits(Package.PreloadDependencyOffset, Package.PreloadDependencyCount, 4)))
+		{
+			SkipAsset(TEXT("invalid package header or table bounds"));
+			return;
+		}
+
+		// Match FLinkerLoad before reading FObjectExport's optional script offsets.
+		const uint32 PackageFlags = Package.GetPackageFlags();
+		Reader.SetUseUnversionedPropertySerialization((PackageFlags & PKG_UnversionedProperties) != 0);
+		Reader.SetIsLoadingFromCookedPackage((PackageFlags & PKG_Cooked) != 0);
+
+		// The summary has already set the correct byte order.
+		Reader.Seek(sizeof(int32));
+		int32 LegacyFileVersion = -8;
+		Reader << LegacyFileVersion;
+
+		if (LegacyFileVersion >= -7)
+		{
+			// UE4 pak
+			Reader.SetUEVer(FPackageFileVersion(VER_LATEST_ENGINE_UE4, EUnrealEngineObjectUE5Version::INITIAL_VERSION));
+		}
+
+		// Serialize Names
+		const int32 NameCount = Package.NameCount;
+		if (NameCount > 0)
+		{
+			NameMap.Reserve(NameCount);
+		}
+
+		FNameEntrySerialized NameEntry(ENAME_LinkerConstructor);
+		Reader.Seek(Package.NameOffset);
+
+		for (int32 i = 0; i < NameCount; ++i)
+		{
+			Reader << NameEntry;
+			if (Reader.IsError())
 			{
-				File->AssetSummary = MakeShared<FAssetSummary>();
+				SkipAsset(TEXT("invalid name"));
+				return;
+			}
+			NameMap.Emplace(FName(NameEntry).GetDisplayIndex());
+
+			if (NameEntry.bIsWide)
+			{
+				Parsed->Names.Add(MakeShared<FName>(NameEntry.WideName));
 			}
 			else
 			{
-				File->AssetSummary->Names.Empty();
-				File->AssetSummary->ObjectExports.Empty();
-				File->AssetSummary->ObjectImports.Empty();
-			}
-			
-			TArray<FNameEntryId> NameMap;
-			FAssetParseMemoryReader Reader(NameMap, FileBuffer);
-
-			// Serialize summary
-			Reader << File->AssetSummary->PackageSummary;
-			
-			Reader.Seek(0);
-			int32 Tag = 0;
-			Reader << Tag;
-			if (Tag == PACKAGE_FILE_TAG_SWAPPED)
-			{
-				if (Reader.ForceByteSwapping())
-				{
-					Reader.SetByteSwapping(false);
-				}
-				else
-				{
-					Reader.SetByteSwapping(true);
-				}
-			}
-
-			int32 LegacyFileVersion = -8;
-			Reader << LegacyFileVersion;
-
-			if (LegacyFileVersion >= -7)
-			{
-				// UE4 pak
-				Reader.SetUEVer(FPackageFileVersion(VER_LATEST_ENGINE_UE4, EUnrealEngineObjectUE5Version::INITIAL_VERSION));
-			}
-			
-			// Serialize Names
-			const int32 NameCount = File->AssetSummary->PackageSummary.NameCount;
-			if (NameCount > 0)
-			{
-				NameMap.Reserve(NameCount);
-			}
-
-			FNameEntrySerialized NameEntry(ENAME_LinkerConstructor);
-			Reader.Seek(File->AssetSummary->PackageSummary.NameOffset);
-
-			for (int32 i = 0; i < NameCount; ++i)
-			{
-				Reader << NameEntry;
-				NameMap.Emplace(FName(NameEntry).GetDisplayIndex());
-
-				if (NameEntry.bIsWide)
-				{
-					File->AssetSummary->Names.Add(MakeShared<FName>(NameEntry.WideName));
-				}
-				else
-				{
-					File->AssetSummary->Names.Add(MakeShared<FName>(NameEntry.AnsiName));
-				}
-			}
-			File->AssetSummary->Names.Shrink();
-
-			// Serialize Export Table
-			TArray<FObjectExport> Exports;
-			Exports.AddZeroed(File->AssetSummary->PackageSummary.ExportCount);
-			Reader.Seek(File->AssetSummary->PackageSummary.ExportOffset);
-			for (int32 i = 0; i < File->AssetSummary->PackageSummary.ExportCount; ++i)
-			{
-				Reader << Exports[i];
-
-				FObjectExportPtrType ExportEx = MakeShared<FObjectExportEx>();
-				ExportEx->Index = i;
-				ExportEx->ObjectName = Exports[i].ObjectName;
-				ExportEx->SerialSize = Exports[i].SerialSize;
-				ExportEx->SerialOffset = Exports[i].SerialOffset;
-				ExportEx->bIsAsset = Exports[i].bIsAsset;
-				ExportEx->bNotForClient = Exports[i].bNotForClient;
-				ExportEx->bNotForServer = Exports[i].bNotForServer;
-
-				File->AssetSummary->ObjectExports.Add(ExportEx);
-			}
-			File->AssetSummary->ObjectExports.Shrink();
-
-			// Serialize Import Table
-			TArray<FObjectImport> Imports;
-			Imports.AddZeroed(File->AssetSummary->PackageSummary.ImportCount);
-			Reader.Seek(File->AssetSummary->PackageSummary.ImportOffset);
-			for (int32 i = 0; i < File->AssetSummary->PackageSummary.ImportCount; ++i)
-			{
-				Reader << Imports[i];
-
-				FObjectImportPtrType ImportEx = MakeShared<FObjectImportEx>();
-				ImportEx->Index = i;
-				ImportEx->ObjectName = Imports[i].ObjectName;
-				ImportEx->ClassPackage = Imports[i].ClassPackage;
-				ImportEx->ClassName = Imports[i].ClassName;
-
-				File->AssetSummary->ObjectImports.Add(ImportEx);
-			}
-			File->AssetSummary->ObjectImports.Shrink();
-
-			FName MainObjectName = *FPaths::GetBaseFilename(File->Filename.ToString());
-			FName MainClassObjectName = *FString::Printf(TEXT("%s_C"), *MainObjectName.ToString());
-			FName MainObjectClassName = NAME_None;
-			FName MainClassObjectClassName = NAME_None;
-			FName AssetClass = NAME_None;
-
-			// Parse Export Object Path
-			for (int32 i = 0; i < File->AssetSummary->ObjectExports.Num(); ++i)
-			{
-				const FObjectExport& Export = Exports[i];
-				FObjectExportPtrType& ExportEx = File->AssetSummary->ObjectExports[i];
-				ExportEx->ObjectPath = *FindFullPath(Exports, i, TEXT("."));
-
-				ParseObjectName(Imports, Exports, Export.ClassIndex, ExportEx->ClassName);
-				ParseObjectName(Imports, Exports, Export.TemplateIndex, ExportEx->TemplateObject);
-				ParseObjectName(Imports, Exports, Export.SuperIndex, ExportEx->Super);
-
-				FName ObjectName = *FPaths::GetBaseFilename(ExportEx->ObjectName.ToString());
-				if (ObjectName == MainObjectName)
-				{
-					MainObjectClassName = ExportEx->ClassName;
-				}
-				else if (ObjectName == MainClassObjectName)
-				{
-					MainClassObjectClassName = ExportEx->ClassName;
-				}
-
-				if (ExportEx->bIsAsset)
-				{
-					AssetClass = ExportEx->ClassName;
-				}
-			}
-
-			if (MainObjectClassName == NAME_None && MainClassObjectClassName == NAME_None)
-			{
-				if (File->AssetSummary->ObjectExports.Num() == 1)
-				{
-					MainObjectClassName = File->AssetSummary->ObjectExports[0]->ClassName;
-				}
-				else if (!AssetClass.IsNone())
-				{
-					MainObjectClassName = AssetClass;
-				}
-			}
-
-			if (MainObjectClassName != NAME_None || MainClassObjectClassName != NAME_None)
-			{
-				FScopeLock ScopeLock(&Mutex);
-				ClassMap.Add(File->PackagePath, MainObjectClassName != NAME_None ? MainObjectClassName : MainClassObjectClassName);
-			}
-
-			const bool bFillDependency = File->AssetSummary->DependencyList.Num() <= 0;
-			for (int32 i = 0; i < File->AssetSummary->ObjectImports.Num(); ++i)
-			{
-				const FObjectImport& Import = Imports[i];
-				FObjectImportPtrType& ImportEx = File->AssetSummary->ObjectImports[i];
-
-				ImportEx->ObjectPath = *FindFullPath(Imports, i);
-
-				if (bFillDependency && Import.ClassName == "Package" && !ImportEx->ObjectPath.ToString().StartsWith(TEXT("/Script")))
-				{
-					FPackageInfoPtr Depends = MakeShared<FPackageInfo>();
-					Depends->PackageName = ImportEx->ObjectPath;
-					File->AssetSummary->DependencyList.Add(Depends);
-
-					FScopeLock ScopeLock(&Mutex);
-					DependsMap.Add(ImportEx->ObjectPath, File->PackagePath);
-				}
-			}
-			File->AssetSummary->DependencyList.Shrink();
-
-			// Serialize Preload Dependency
-			TArray<FPackageIndex> PreloadDependencies;
-			if (File->AssetSummary->PackageSummary.PreloadDependencyCount > 0)
-			{
-				PreloadDependencies.AddZeroed(File->AssetSummary->PackageSummary.PreloadDependencyCount);
-				Reader.Seek(File->AssetSummary->PackageSummary.PreloadDependencyOffset);
-				for (int32 i = 0; i < File->AssetSummary->PackageSummary.PreloadDependencyCount; ++i)
-				{
-					Reader << PreloadDependencies[i];
-				}
-
-				// Parse Preload Dependency
-				for (int32 i = 0; i < File->AssetSummary->ObjectExports.Num(); ++i)
-				{
-					const FObjectExport& Export = Exports[i];
-					FObjectExportPtrType& ExportEx = File->AssetSummary->ObjectExports[i];
-
-					if (Export.FirstExportDependency >= 0)
-					{
-						FName ObjectName;
-						int32 RunningIndex = Export.FirstExportDependency;
-						for (int32 Index = Export.SerializationBeforeSerializationDependencies; Index > 0; Index--)
-						{
-							FPackageIndex Dep = PreloadDependencies[RunningIndex++];
-
-							if (ParseObjectPath(File->AssetSummary, Dep, ObjectName))
-							{
-								FPackageInfoPtr Depends = MakeShared<FPackageInfo>();
-								Depends->PackageName = ObjectName;
-								Depends->ExtraInfo = TEXT("Serialization Before Serialization");
-
-								ExportEx->DependencyList.Add(Depends);
-							}
-						}
-
-						for (int32 Index = Export.CreateBeforeSerializationDependencies; Index > 0; Index--)
-						{
-							FPackageIndex Dep = PreloadDependencies[RunningIndex++];
-
-							if (ParseObjectPath(File->AssetSummary, Dep, ObjectName))
-							{
-								FPackageInfoPtr Depends = MakeShared<FPackageInfo>();
-								Depends->PackageName = ObjectName;
-								Depends->ExtraInfo = TEXT("Create Before Serialization");
-
-								ExportEx->DependencyList.Add(Depends);
-							}
-						}
-
-						for (int32 Index = Export.SerializationBeforeCreateDependencies; Index > 0; Index--)
-						{
-							FPackageIndex Dep = PreloadDependencies[RunningIndex++];
-
-							if (ParseObjectPath(File->AssetSummary, Dep, ObjectName))
-							{
-								FPackageInfoPtr Depends = MakeShared<FPackageInfo>();
-								Depends->PackageName = ObjectName;
-								Depends->ExtraInfo = TEXT("Serialization Before Create");
-
-								ExportEx->DependencyList.Add(Depends);
-							}
-						}
-
-						for (int32 Index = Export.CreateBeforeCreateDependencies; Index > 0; Index--)
-						{
-							FPackageIndex Dep = PreloadDependencies[RunningIndex++];
-
-							if (ParseObjectPath(File->AssetSummary, Dep, ObjectName))
-							{
-								FPackageInfoPtr Depends = MakeShared<FPackageInfo>();
-								Depends->PackageName = ObjectName;
-								Depends->ExtraInfo = TEXT("Create Before Create");
-
-								ExportEx->DependencyList.Add(Depends);
-							}
-						}
-
-						ExportEx->DependencyList.Shrink();
-					}
-				}
+				Parsed->Names.Add(MakeShared<FName>(NameEntry.AnsiName));
 			}
 		}
+		Parsed->Names.Shrink();
+
+		// Serialize Export Table
+		TArray<FObjectExport> Exports;
+		Exports.AddZeroed(Package.ExportCount);
+		Reader.Seek(Package.ExportOffset);
+		for (int32 i = 0; i < Package.ExportCount; ++i)
+		{
+			Reader << Exports[i];
+			if (Reader.IsError() || !IsValidDependencyRange(Exports[i], FMath::Max(0, Package.PreloadDependencyCount)))
+			{
+				SkipAsset(TEXT("invalid export or dependency range"));
+				return;
+			}
+
+			FObjectExportPtrType ExportEx = MakeShared<FObjectExportEx>();
+			ExportEx->Index = i;
+			ExportEx->ObjectName = Exports[i].ObjectName;
+			ExportEx->SerialSize = Exports[i].SerialSize;
+			ExportEx->SerialOffset = Exports[i].SerialOffset;
+			ExportEx->bIsAsset = Exports[i].bIsAsset;
+			ExportEx->bNotForClient = Exports[i].bNotForClient;
+			ExportEx->bNotForServer = Exports[i].bNotForServer;
+
+			Parsed->ObjectExports.Add(ExportEx);
+		}
+		Parsed->ObjectExports.Shrink();
+
+		// Serialize Import Table
+		TArray<FObjectImport> Imports;
+		Imports.AddZeroed(Package.ImportCount);
+		Reader.Seek(Package.ImportOffset);
+		// Older cooked UE5 packages omit PackageName. The current engine reads
+		// it even with editor data stripped, consuming 40 bytes instead of 32.
+		const bool bCompactImports = Reader.IsFilterEditorOnly()
+			&& Reader.UEVer() >= EUnrealEngineObjectUE5Version::OPTIONAL_RESOURCES
+			&& int64(Package.ExportOffset) - Package.ImportOffset == int64(Package.ImportCount) * 32;
+		for (int32 i = 0; i < Package.ImportCount; ++i)
+		{
+			FObjectImport& Import = Imports[i];
+			if (bCompactImports)
+			{
+				Reader << Import.ClassPackage << Import.ClassName << Import.OuterIndex << Import.ObjectName << Import.bImportOptional;
+			}
+			else
+			{
+				Reader << Import;
+			}
+			if (Reader.IsError())
+			{
+				SkipAsset(TEXT("invalid import"));
+				return;
+			}
+
+			FObjectImportPtrType ImportEx = MakeShared<FObjectImportEx>();
+			ImportEx->Index = i;
+			ImportEx->ObjectName = Imports[i].ObjectName;
+			ImportEx->ClassPackage = Imports[i].ClassPackage;
+			ImportEx->ClassName = Imports[i].ClassName;
+
+			Parsed->ObjectImports.Add(ImportEx);
+		}
+		Parsed->ObjectImports.Shrink();
+
+		FName MainObjectName = *FPaths::GetBaseFilename(File->Filename.ToString());
+		FName MainClassObjectName = *FString::Printf(TEXT("%s_C"), *MainObjectName.ToString());
+		FName MainObjectClassName = NAME_None;
+		FName MainClassObjectClassName = NAME_None;
+		FName AssetClass = NAME_None;
+
+		// Parse Export Object Path
+		for (int32 i = 0; i < Parsed->ObjectExports.Num(); ++i)
+		{
+			const FObjectExport& Export = Exports[i];
+			FObjectExportPtrType& ExportEx = Parsed->ObjectExports[i];
+			if (!FindFullPath(Imports, Exports, FPackageIndex::FromExport(i), TEXT("."), ExportEx->ObjectPath))
+			{
+				SkipAsset(TEXT("invalid or cyclic export path"));
+				return;
+			}
+
+			ParseObjectName(Imports, Exports, Export.ClassIndex, ExportEx->ClassName);
+			ParseObjectName(Imports, Exports, Export.TemplateIndex, ExportEx->TemplateObject);
+			ParseObjectName(Imports, Exports, Export.SuperIndex, ExportEx->Super);
+
+			FName ObjectName = *FPaths::GetBaseFilename(ExportEx->ObjectName.ToString());
+			if (ObjectName == MainObjectName)
+			{
+				MainObjectClassName = ExportEx->ClassName;
+			}
+			else if (ObjectName == MainClassObjectName)
+			{
+				MainClassObjectClassName = ExportEx->ClassName;
+			}
+
+			if (ExportEx->bIsAsset)
+			{
+				AssetClass = ExportEx->ClassName;
+			}
+		}
+
+		if (MainObjectClassName == NAME_None && MainClassObjectClassName == NAME_None)
+		{
+			if (Parsed->ObjectExports.Num() == 1)
+			{
+				MainObjectClassName = Parsed->ObjectExports[0]->ClassName;
+			}
+			else if (!AssetClass.IsNone())
+			{
+				MainObjectClassName = AssetClass;
+			}
+		}
+
+		if (File->AssetSummary.IsValid())
+		{
+			Parsed->DependencyList = File->AssetSummary->DependencyList;
+			Parsed->DependentList = File->AssetSummary->DependentList;
+		}
+		const bool bFillDependency = Parsed->DependencyList.Num() <= 0;
+		for (int32 i = 0; i < Parsed->ObjectImports.Num(); ++i)
+		{
+			const FObjectImport& Import = Imports[i];
+			FObjectImportPtrType& ImportEx = Parsed->ObjectImports[i];
+
+			if (!FindFullPath(Imports, Exports, FPackageIndex::FromImport(i), TEXT("/"), ImportEx->ObjectPath))
+			{
+				SkipAsset(TEXT("invalid or cyclic import path"));
+				return;
+			}
+
+			if (bFillDependency && Import.ClassName == "Package" && !ImportEx->ObjectPath.ToString().StartsWith(TEXT("/Script")))
+			{
+				FPackageInfoPtr Depends = MakeShared<FPackageInfo>();
+				Depends->PackageName = ImportEx->ObjectPath;
+				Parsed->DependencyList.Add(Depends);
+			}
+		}
+		Parsed->DependencyList.Shrink();
+
+		// Serialize Preload Dependency
+		TArray<FPackageIndex> PreloadDependencies;
+		if (Package.PreloadDependencyCount > 0)
+		{
+			PreloadDependencies.AddZeroed(Package.PreloadDependencyCount);
+			Reader.Seek(Package.PreloadDependencyOffset);
+			for (int32 i = 0; i < Package.PreloadDependencyCount; ++i)
+			{
+				Reader << PreloadDependencies[i];
+			}
+
+			if (Reader.IsError())
+			{
+				SkipAsset(TEXT("invalid preload table"));
+				return;
+			}
+
+			for (int32 i = 0; i < Exports.Num(); ++i)
+			{
+				const FObjectExport& Export = Exports[i];
+				// All four contiguous ranges were checked before reading the table.
+				int32 RunningIndex = Export.FirstExportDependency;
+				auto AddDependencies = [&](int32 Count, const TCHAR* Kind)
+				{
+					for (int32 j = 0; j < Count; ++j)
+					{
+						FName ObjectName;
+						if (ParseObjectPath(Parsed, PreloadDependencies[RunningIndex++], ObjectName))
+						{
+							FPackageInfoPtr Depends = MakeShared<FPackageInfo>();
+							Depends->PackageName = ObjectName;
+							Depends->ExtraInfo = Kind;
+							Parsed->ObjectExports[i]->DependencyList.Add(Depends);
+						}
+					}
+				};
+				AddDependencies(Export.SerializationBeforeSerializationDependencies, TEXT("Serialization Before Serialization"));
+				AddDependencies(Export.CreateBeforeSerializationDependencies, TEXT("Create Before Serialization"));
+				AddDependencies(Export.SerializationBeforeCreateDependencies, TEXT("Serialization Before Create"));
+				AddDependencies(Export.CreateBeforeCreateDependencies, TEXT("Create Before Create"));
+				Parsed->ObjectExports[i]->DependencyList.Shrink();
+			}
+		}
+
+		FScopeLock ScopeLock(&Mutex);
+		if (MainObjectClassName != NAME_None || MainClassObjectClassName != NAME_None)
+		{
+			ClassMap.Add(File->PackagePath, MainObjectClassName != NAME_None ? MainObjectClassName : MainClassObjectClassName);
+		}
+		if (bFillDependency)
+		{
+			for (const FPackageInfoPtr& Depends : Parsed->DependencyList)
+			{
+				DependsMap.Add(Depends->PackageName, File->PackagePath);
+			}
+		}
+		File->AssetSummary = MoveTemp(Parsed);
 	}, bForceSingleThread);
 
 	// Parse depends
